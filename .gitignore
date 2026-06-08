@@ -1,0 +1,48 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.eggs/
+dist/
+build/
+*.so
+
+# Data — shards are large, store elsewhere
+data/processed/
+data/benchmarks/
+tok_cache/
+
+# Checkpoints — too large for GitHub
+checkpoints/
+*.pt
+*.pth
+
+# Logs — keep structure, ignore binary TensorBoard events
+logs/tb/
+logs/position_loss/
+*.tfevents.*
+
+# Keep these result files
+!results/
+!results/*.json
+!results/*.csv
+!results/*.md
+
+# Environment
+.env
+*.env
+venv/
+.venv/
+
+# IDE
+.vscode/
+.idea/
+*.swp
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Lightning / Kaggle artifacts
+auto_resume.sh
+tok_cache/
