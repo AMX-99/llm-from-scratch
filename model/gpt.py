@@ -86,3 +86,52 @@ def apply_rope(x: torch.Tensor, freqs_cis: torch.Tensor) -> torch.Tensor:
     x_c   = torch.view_as_complex(x.float().reshape(B, H, T, D // 2, 2))
     freqs = freqs_cis[:T].unsqueeze(0).unsqueeze(0)        # (1, 1, T, D/2)
     return torch.view_as_real(x_c * freqs).reshape(B, H, T, D).to(x.dtype)
+
+
+# ── Grouped Query Attention ───────────────────────────────────────────────────
+
+class GroupedQueryAttention(nn.Module):
+    """
+    Multi-head attention with Grouped Query Attention (GQA).
+
+    n_kv_heads KV heads are shared across n_heads // n_kv_heads query groups.
+    Reduces KV cache memory by n_heads/n_kv_heads × vs standard MHA.
+    Used in Mistral, LLaMA-2-70B, Gemma, and most modern large LLMs.
+
+    FlashAttention-2 is used automatically via torch SDPA when available.
+    """
+
+    def __init__(self, config: GPTConfig):
+        super().__init__()
+        assert config.n_heads % config.n_kv_heads == 0, \
+            f"n_heads ({config.n_heads}) must be divisible by n_kv_heads ({config.n_kv_heads})"
+
+        self.n_heads    = config.n_heads
+        self.n_kv_heads = config.n_kv_heads
+        self.n_rep      = config.n_heads // config.n_kv_heads
+        self.d_head     = config.d_head
+
+        self.q_proj = nn.Linear(config.d_model, config.n_heads    * config.d_head, bias=False)
+        self.k_proj = nn.Linear(config.d_model, config.n_kv_heads * config.d_head, bias=False)
+        self.v_proj = nn.Linear(config.d_model, config.n_kv_heads * config.d_head, bias=False)
+        self.o_proj = nn.Linear(config.n_heads * config.d_head, config.d_model,    bias=False)
+
+    def forward(self, x: torch.Tensor, freqs_cis: torch.Tensor) -> torch.Tensor:
+        B, T, _ = x.shape
+
+        q = self.q_proj(x).view(B, T, self.n_heads,    self.d_head).transpose(1, 2)
+        k = self.k_proj(x).view(B, T, self.n_kv_heads, self.d_head).transpose(1, 2)
+        v = self.v_proj(x).view(B, T, self.n_kv_heads, self.d_head).transpose(1, 2)
+
+        # Apply RoPE to queries and keys
+        q = apply_rope(q, freqs_cis)
+        k = apply_rope(k, freqs_cis)
+
+        # Expand KV heads to match Q heads (GQA repeat interleave)
+        k = k.repeat_interleave(self.n_rep, dim=1)
+        v = v.repeat_interleave(self.n_rep, dim=1)
+
+        # FlashAttention-2 via PyTorch SDPA kernel (causal mask)
+        out = F.scaled_dot_product_attention(q, k, v, is_causal=True)
+
+        return self.o_proj(out.transpose(1, 2).contiguous().view(B, T, -1))
