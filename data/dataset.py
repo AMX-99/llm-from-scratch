@@ -79,3 +79,76 @@ class ShardedTokenDataset(IterableDataset):
                     y = tokens[start + 1       : start + self.context_len + 1]
                     yield torch.from_numpy(x).long(), torch.from_numpy(y).long()
             epoch += 1
+
+
+class ShardedValDataset(Dataset):
+    """
+    Map-style validation dataset backed by val shards.
+
+    All ranks load the same data; DistributedSampler in the DataLoader
+    assigns each rank a disjoint slice. After eval, all_reduce(loss)
+    gives the true mean across all ranks.
+
+    Val shards are small enough to hold in CPU RAM (100M tokens = ~200MB uint16).
+    """
+
+    def __init__(self, shard_dir: Path, context_len: int = 2048):
+        super().__init__()
+        shards = sorted(shard_dir.glob("shard_*.npy"))
+        if not shards:
+            raise FileNotFoundError(f"No val shards found in {shard_dir}")
+
+        tokens = np.concatenate([np.load(s).astype(np.int64) for s in shards])
+        n      = len(tokens)
+        n_seqs = (n - 1) // context_len
+
+        self.x = np.lib.stride_tricks.as_strided(
+            tokens,
+            shape=(n_seqs, context_len),
+            strides=(tokens.itemsize * context_len, tokens.itemsize),
+        ).copy()
+        self.y = np.lib.stride_tricks.as_strided(
+            tokens[1:],
+            shape=(n_seqs, context_len),
+            strides=(tokens.itemsize * context_len, tokens.itemsize),
+        ).copy()
+        log.info(f"Val dataset: {len(shards)} shard(s), {len(self):,} sequences")
+
+    def __len__(self) -> int:
+        return min(len(self.x), 50_000)
+
+    def __getitem__(self, idx: int):
+        return torch.from_numpy(self.x[idx]).long(), torch.from_numpy(self.y[idx]).long()
+
+
+# ── Factory functions ─────────────────────────────────────────────────────────
+
+def get_train_dataloader(
+    shard_dir:   str | Path,
+    context_len: int,
+    batch_size:  int,
+    rank:        int = 0,
+    world_size:  int = 1,
+    seed:        int = 42,
+    num_workers: int = 2,
+) -> DataLoader:
+    ds = ShardedTokenDataset(
+        shard_dir   = Path(shard_dir) / "train",
+        context_len = context_len,
+        rank        = rank,
+        world_size  = world_size,
+        seed        = seed,
+    )
+    return DataLoader(
+        ds,
+        batch_size         = batch_size,
+        num_workers        = num_workers,
+        pin_memory         = True,
+        prefetch_factor    = 2 if num_workers > 0 else None,
+        persistent_workers = num_workers > 0,
+    )
+
+
+def get_val_dataset(shard_dir: str | Path, context_len: int) -> ShardedValDataset:
+    """Returns the map-style val dataset. Wrap with DistributedSampler for DDP eval."""
+    return ShardedValDataset(Path(shard_dir) / "val", context_len)
