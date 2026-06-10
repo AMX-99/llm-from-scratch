@@ -418,4 +418,71 @@ def train(cfg: dict, resume_path: Optional[str] = None) -> None:
             prune_checkpoints(ckpt_dir, keep=3)
 
         step += 1
-    # (end of loop)
+
+    # ── End of training ───────────────────────────────────────────────────────
+    if is_main:
+        elapsed   = time.time() - t_start
+        final_val = evaluate_ddp(model, val_dataset, micro_bs, rank, world_size, device,
+                                 n_batches=200)
+        log.info(f"Training complete | time={elapsed/3600:.2f}h | final_val={final_val:.4f}")
+
+        save_checkpoint(raw_model, optimizer, step, final_val, cfg, ckpt_dir, tag="final")
+
+        if writer:
+            writer.add_scalar("val/final_loss", final_val, step)
+            writer.add_hparams(
+                {k: v for k, v in cfg.items()
+                 if not k.startswith("_") and isinstance(v, (int, float, str, bool))},
+                {"hparam/final_val_loss": final_val},
+            )
+            writer.close()
+
+        stability.save_warmup_plot_data(log_dir)
+        stability.save_stability_report(log_dir)
+
+        (log_dir / "training_history.json").write_text(json.dumps({
+            "run_name":       cfg.get("run_name"),
+            "val_losses":     val_losses,
+            "final_val_loss": final_val,
+            "total_tokens":   tokens_so_far,
+            "total_steps":    step,
+            "total_time_h":   round(elapsed / 3600, 3),
+        }, indent=2))
+
+        log_cost_entry(
+            run_name       = cfg.get("run_name", "train"),
+            gpu_type       = cfg.get("gpu_type", "unknown"),
+            n_gpus         = world_size,
+            estimated_cost = cfg.get("estimated_cost_usd", 0.0),
+            actual_cost    = 0.0,
+            mfu            = compute_mfu(
+                raw_model.count_parameters()["total"], actual_tps,
+                elapsed / max(step - start_step, 1), gpu_tflops, world_size
+            ),
+            final_val_loss = final_val,
+            log_dir        = log_dir,
+        )
+
+    if use_ddp:
+        cleanup_ddp()
+
+
+# ── Entry point ───────────────────────────────────────────────────────────────
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--config", required=True, help="Path to JSON config file")
+    parser.add_argument("--resume", default=None,
+                        help="Checkpoint path, or 'auto' to find latest")
+    args = parser.parse_args()
+
+    with open(args.config) as f:
+        cfg = json.load(f)
+
+    resume = args.resume
+    if resume == "auto":
+        ckpt_dir = Path(cfg.get("checkpoint_dir", "./checkpoints"))
+        resume   = find_latest_checkpoint(ckpt_dir)
+        log.info(f"Auto-resume: {'found ' + resume if resume else 'no checkpoint, starting fresh'}")
+
+    train(cfg, resume_path=resume)
