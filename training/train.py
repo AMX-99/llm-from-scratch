@@ -195,3 +195,227 @@ def evaluate_ddp(
 
 
 # ── Training ──────────────────────────────────────────────────────────────────
+
+def train(cfg: dict, resume_path: Optional[str] = None) -> None:
+    global _PREEMPTED
+
+    # Reduce CUDA memory fragmentation (critical on shared GPU environments)
+    os.environ.setdefault(
+        "PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True,max_split_size_mb:128"
+    )
+
+    # ── DDP / device ──────────────────────────────────────────────────────────
+    use_ddp = "WORLD_SIZE" in os.environ and int(os.environ["WORLD_SIZE"]) > 1
+    if use_ddp:
+        rank, world_size, local_rank = setup_ddp()
+        device = torch.device(f"cuda:{local_rank}")
+    else:
+        rank, world_size, local_rank = 0, 1, 0
+        device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+
+    is_main = rank == 0
+
+    # Clear any stale CUDA state from previous runs
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
+        torch.cuda.reset_peak_memory_stats()
+        if is_main:
+            free, total = torch.cuda.mem_get_info()
+            log.info(f"VRAM free at startup: {free/1e9:.1f}GB / {total/1e9:.1f}GB")
+
+    # ── Paths ─────────────────────────────────────────────────────────────────
+    log_dir  = Path(cfg.get("log_dir",        "./logs"))
+    ckpt_dir = Path(cfg.get("checkpoint_dir", "./checkpoints"))
+    if is_main:
+        for d in [log_dir, ckpt_dir, log_dir / "tb", log_dir / "position_loss"]:
+            d.mkdir(parents=True, exist_ok=True)
+    if use_ddp:
+        dist.barrier()
+
+    if is_main:
+        log.info("=" * 66)
+        log.info(f"  {cfg.get('run_name', 'train')}  |  {datetime.now().isoformat()}")
+        log.info(f"  DDP: {use_ddp}  world_size={world_size}  device={device}")
+        log.info(f"  Resume: {resume_path or 'None'}")
+        log.info("=" * 66)
+
+    writer = SummaryWriter(log_dir=str(log_dir / "tb")) if is_main else None
+
+    # ── Model ─────────────────────────────────────────────────────────────────
+    model_cfg = GPTConfig(
+        n_layers    = cfg["n_layers"],
+        d_model     = cfg["d_model"],
+        n_heads     = cfg["n_heads"],
+        n_kv_heads  = cfg["n_kv_heads"],
+        d_head      = cfg["d_head"],
+        ffn_hidden  = cfg["ffn_hidden"],
+        context_len = cfg["context_len"],
+        vocab_size  = cfg["vocab_size"],
+    )
+    model = GPT(model_cfg).to(device)
+    if is_main:
+        p = model.count_parameters()
+        log.info(f"Model: {p['total']/1e6:.1f}M parameters")
+
+    if use_ddp:
+        model = DDP(model, device_ids=[local_rank], output_device=local_rank)
+    raw_model = model.module if use_ddp else model
+
+    # ── Optimizer (no weight decay on 1-D params) ──────────────────────────
+    decay   = [p for n, p in raw_model.named_parameters() if p.dim() >= 2]
+    nodecay = [p for n, p in raw_model.named_parameters() if p.dim() <  2]
+    optimizer = AdamW(
+        [{"params": decay,   "weight_decay": cfg["weight_decay"]},
+         {"params": nodecay, "weight_decay": 0.0}],
+        lr    = cfg["lr_max"],
+        betas = (cfg["beta1"], cfg["beta2"]),
+        eps   = cfg["eps"],
+        fused = torch.cuda.is_available(),
+    )
+
+    # ── Resume ────────────────────────────────────────────────────────────────
+    start_step = 0
+    if resume_path:
+        start_step = load_checkpoint(resume_path, model, optimizer, device)
+    if use_ddp:
+        dist.barrier()
+
+    # ── Batch / schedule ──────────────────────────────────────────────────────
+    ctx         = cfg["context_len"]
+    accum       = cfg.get("grad_accum_steps", 8)
+    micro_bs    = max(1, cfg["batch_tokens"] // (world_size * ctx * accum))
+    actual_tps  = micro_bs * world_size * ctx * accum
+    total_steps = cfg["total_tokens"] // actual_tps
+    warmup      = max(1, int(total_steps * 0.02))
+
+    if is_main:
+        log.info(f"Batch: micro_bs={micro_bs} × {world_size}GPU × ctx={ctx} × accum={accum}"
+                 f" = {actual_tps:,} tok/step")
+        log.info(f"Steps: {total_steps:,} total | warmup={warmup} | start={start_step}")
+        log.info(f"LR:    {cfg['lr_max']:.1e} → {cfg['lr_min']:.1e}")
+
+    # ── Data ──────────────────────────────────────────────────────────────────
+    train_loader = get_train_dataloader(
+        shard_dir=cfg["data_dir"], context_len=ctx,
+        batch_size=micro_bs, rank=rank, world_size=world_size,
+        seed=cfg.get("seed", 42), num_workers=cfg.get("num_workers", 4),
+    )
+    val_dataset = get_val_dataset(shard_dir=cfg["data_dir"], context_len=ctx)
+
+    # ── Instrumentation ───────────────────────────────────────────────────────
+    stability   = StabilityDetector()
+    pos_tracker = PositionLossTracker(ctx, out_dir=log_dir / "position_loss")
+    gpu_tflops  = GPU_TFLOPS.get(cfg.get("gpu_type", "RTX6000Pro"), 250.0)
+
+    # ── Training loop ─────────────────────────────────────────────────────────
+    model.train()
+    train_iter    = iter(train_loader)
+    step          = start_step
+    tokens_so_far = start_step * actual_tps
+    last_val_loss = float("nan")
+    val_losses:   list[tuple[int, float]] = []
+    t_start       = time.time()
+    t_step        = time.time()
+
+    log.info(f"[Rank {rank}] Training from step {step} → {total_steps}")
+
+    while step < total_steps:
+        if _PREEMPTED:
+            log.warning(f"Preempting at step {step} — saving checkpoint.")
+            if is_main:
+                save_checkpoint(raw_model, optimizer, step, last_val_loss,
+                                cfg, ckpt_dir, tag="preempted")
+            if use_ddp:
+                dist.barrier()
+            break
+
+        # LR update
+        lr = get_lr(step, warmup, total_steps, cfg["lr_max"], cfg["lr_min"])
+        for pg in optimizer.param_groups:
+            pg["lr"] = lr
+
+        # Gradient accumulation
+        optimizer.zero_grad(set_to_none=True)
+        step_loss  = 0.0
+        last_batch = None
+
+        for micro_step in range(accum):
+            try:
+                x, y = next(train_iter)
+            except StopIteration:
+                train_iter = iter(train_loader)
+                x, y = next(train_iter)
+            x = x.to(device, non_blocking=True)
+            y = y.to(device, non_blocking=True)
+            last_batch = (x, y)
+
+            sync_ctx = (
+                model.no_sync()
+                if use_ddp and micro_step < accum - 1
+                else contextlib.nullcontext()
+            )
+            with sync_ctx:
+                with torch.autocast(device_type="cuda", dtype=torch.bfloat16):
+                    _, loss = model(x, y)
+                    loss    = loss / accum
+                loss.backward()
+                step_loss += loss.item()
+
+        gnorm = nn.utils.clip_grad_norm_(model.parameters(), cfg["grad_clip"])
+        optimizer.step()
+
+        tokens_so_far += actual_tps
+        step_time      = time.time() - t_step
+        t_step         = time.time()
+
+        if is_main and last_batch is not None:
+            pos_tracker.record(step, model, last_batch, device)
+
+        if is_main:
+            flag = stability.check(step, step_loss, gnorm.item(), lr,
+                                   is_warmup=(step < warmup))
+            if flag == "NaN_LOSS":
+                save_checkpoint(raw_model, optimizer, step, float("nan"),
+                                cfg, ckpt_dir, tag="nan_halt")
+                break
+
+        # Logging
+        if is_main and step % cfg.get("log_interval", 10) == 0:
+            mfu   = compute_mfu(raw_model.count_parameters()["total"],
+                                actual_tps, step_time, gpu_tflops, world_size)
+            tok_s = actual_tps / max(step_time, 1e-6)
+            eta_h = (total_steps - step) * step_time / 3600
+            log.info(
+                f"step={step:5d}/{total_steps} ({100*step/total_steps:4.1f}%) | "
+                f"loss={step_loss:.4f} | lr={lr:.2e} | gnorm={gnorm:.3f} | "
+                f"tok/s={tok_s:,.0f} | MFU={mfu:.3f} | ETA={eta_h:.1f}h"
+            )
+            if writer:
+                for k, v in [("train/loss", step_loss), ("train/lr", lr),
+                              ("train/grad_norm", gnorm.item()), ("train/mfu", mfu),
+                              ("train/tok_per_sec", tok_s),
+                              ("train/tokens_B", tokens_so_far / 1e9)]:
+                    writer.add_scalar(k, v, step)
+
+        # Validation
+        val_interval = cfg.get("val_interval", 250)
+        if step % val_interval == 0 and step > start_step:
+            val_loss = evaluate_ddp(
+                model, val_dataset, micro_bs, rank, world_size, device)
+            last_val_loss = val_loss
+            if is_main:
+                val_losses.append((step, val_loss))
+                log.info(f"  ╔══ VAL step={step} | val_loss={val_loss:.4f} ══╗")
+                if writer:
+                    writer.add_scalar("val/loss", val_loss, step)
+            if use_ddp:
+                dist.barrier()
+
+        # Checkpoint
+        ckpt_interval = cfg.get("ckpt_interval", 250)
+        if is_main and step % ckpt_interval == 0 and step > start_step:
+            save_checkpoint(raw_model, optimizer, step, last_val_loss, cfg, ckpt_dir)
+            prune_checkpoints(ckpt_dir, keep=3)
+
+        step += 1
+    # (end of loop)
