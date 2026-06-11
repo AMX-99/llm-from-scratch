@@ -1,0 +1,71 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  lint-and-test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: |
+          pip install torch --index-url https://download.pytorch.org/whl/cpu
+          pip install transformers datasets numpy tensorboard
+
+      - name: Syntax check
+        run: |
+          python -m py_compile model/gpt.py
+          python -m py_compile data/preprocess.py
+          python -m py_compile data/dataset.py
+          python -m py_compile training/train.py
+          python -m py_compile training/monitor.py
+          python -m py_compile training/lr_schedule.py
+          python -m py_compile evaluation/eval.py
+          python -m py_compile scripts/lr_range_test.py
+          echo "All files pass syntax check ✓"
+
+      - name: Model forward pass (CPU)
+        run: |
+          python - << 'EOF'
+          import torch
+          import sys
+          sys.path.insert(0, ".")
+          from model.gpt import GPT, GPTConfig
+
+          cfg   = GPTConfig(n_layers=2, d_model=128, n_heads=4, n_kv_heads=2,
+                            d_head=32, ffn_hidden=256, context_len=64, vocab_size=1000)
+          model = GPT(cfg)
+          x     = torch.randint(0, 1000, (2, 64))
+          y     = torch.randint(0, 1000, (2, 64))
+          logits, loss = model(x, y)
+          assert logits.shape == (2, 64, 1000), f"Wrong shape: {logits.shape}"
+          assert loss is not None
+          loss.backward()
+          p = model.count_parameters()
+          print(f"Forward pass OK | params={p['total']:,} | loss={loss.item():.4f}")
+          EOF
+
+      - name: LR schedule test
+        run: |
+          python - << 'EOF'
+          from training.lr_schedule import get_lr, lr_range_test_schedule
+          lr = get_lr(0, 100, 1000, 3e-4, 3e-5)
+          assert lr < 3e-4, "Warmup should start below lr_max"
+          lr = get_lr(100, 100, 1000, 3e-4, 3e-5)
+          assert abs(lr - 3e-4) < 1e-8, "At warmup end, lr should equal lr_max"
+          lr = get_lr(1000, 100, 1000, 3e-4, 3e-5)
+          assert abs(lr - 3e-5) < 1e-8, "At end, lr should equal lr_min"
+          lrs = lr_range_test_schedule(10)
+          assert lrs[0] < lrs[-1], "LR range test should be increasing"
+          print("LR schedule tests passed ✓")
+          EOF
