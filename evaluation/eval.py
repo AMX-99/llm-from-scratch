@@ -155,3 +155,93 @@ def eval_wikitext103(
     log.info(f"WikiText-103 PPL: {result['perplexity']:.2f}  "
              f"95%CI: {result['ppl_95ci']}")
     return result
+
+
+# ── LAMBADA ───────────────────────────────────────────────────────────────────
+
+_LAMBADA_MODES = ("short_range", "long_range", "world_knowledge", "tokenization")
+
+
+def _classify_failure(context: str, answer: str) -> str:
+    sents  = context.strip().split(".")
+    a_lc   = answer.lower().strip()
+    if a_lc in (sents[-1].lower() if sents else ""):
+        return "short_range"
+    if len(sents) > 5 and any(a_lc in s.lower() for s in sents[:-3]):
+        return "long_range"
+    if a_lc not in context.lower():
+        return "world_knowledge"
+    return "tokenization"
+
+
+def eval_lambada(
+    model:           GPT,
+    tokenizer,
+    max_examples:    int = 1000,
+    training_hashes: Optional[set] = None,
+) -> dict:
+    log.info("Evaluating LAMBADA accuracy...")
+    ds = load_dataset("EleutherAI/lambada_openai", split="test")
+
+    correct_flags    = []
+    failure_analysis = []
+    contaminated     = 0
+
+    with torch.no_grad():
+        for i, ex in enumerate(ds):
+            if i >= max_examples:
+                break
+            text = ex.get("text", "")
+            if training_hashes and doc_hash(text) in training_hashes:
+                contaminated += 1
+                continue
+
+            parts = text.rsplit(" ", 1)
+            if len(parts) < 2:
+                continue
+            context, answer = parts[0], parts[1].strip()
+            ans_ids = tokenizer.encode(" " + answer, add_special_tokens=False)
+            ctx_ids = tokenizer.encode(context, add_special_tokens=False)
+
+            cur = torch.tensor(ctx_ids[-2047:], dtype=torch.long).unsqueeze(0).to(DEVICE)
+            pred_ids = []
+            for _ in range(len(ans_ids)):
+                with torch.autocast(device_type="cuda", dtype=torch.bfloat16):
+                    logits, _ = model(cur[:, -2047:])
+                nxt = logits[0, -1, :].argmax().item()
+                pred_ids.append(nxt)
+                cur = torch.cat([cur, torch.tensor([[nxt]], device=DEVICE)], dim=1)
+
+            correct = int(pred_ids == ans_ids)
+            correct_flags.append(float(correct))
+
+            if not correct and len(failure_analysis) < 20:
+                mode = _classify_failure(context, answer)
+                failure_analysis.append({
+                    "index":      i,
+                    "context":    context[-150:] + "…",
+                    "answer":     answer,
+                    "predicted":  tokenizer.decode(pred_ids).strip(),
+                    "mode":       mode,
+                    "hypothesis": {
+                        "short_range":     "Model attended to surface patterns in last sentence only.",
+                        "long_range":      "KV attention failed to propagate early coreference chains.",
+                        "world_knowledge": "Answer requires external knowledge absent from training data.",
+                        "tokenization":    "Multi-token answer: first token already wrong.",
+                    }[mode],
+                })
+
+    mean, lo, hi = bootstrap_ci(correct_flags)
+    result = {
+        "metric":           "LAMBADA Accuracy",
+        "accuracy":         round(mean, 4),
+        "accuracy_pct":     round(mean * 100, 2),
+        "95ci_pct":         [round(lo * 100, 2), round(hi * 100, 2)],
+        "n_examples":       len(correct_flags),
+        "contaminated":     contaminated,
+        "failure_modes":    {m: sum(1 for f in failure_analysis if f["mode"] == m)
+                             for m in _LAMBADA_MODES},
+        "failure_analysis": failure_analysis,
+    }
+    log.info(f"LAMBADA: {mean*100:.1f}%  95%CI: [{lo*100:.1f}%, {hi*100:.1f}%]")
+    return result
