@@ -245,3 +245,115 @@ def eval_lambada(
     }
     log.info(f"LAMBADA: {mean*100:.1f}%  95%CI: [{lo*100:.1f}%, {hi*100:.1f}%]")
     return result
+
+
+# ── BLiMP ─────────────────────────────────────────────────────────────────────
+
+def eval_blimp(
+    model:           GPT,
+    tokenizer,
+    training_hashes: Optional[set] = None,
+) -> dict:
+    log.info(f"Loading {len(BLIMP_PARADIGMS)} BLiMP paradigms...")
+    examples = []
+    for p in BLIMP_PARADIGMS:
+        try:
+            for ex in load_dataset("nyu-mll/blimp", p, split="train"):
+                ex["linguistics_term"] = p
+                examples.append(ex)
+        except Exception as e:
+            log.warning(f"  Skipping {p}: {e}")
+    log.info(f"Loaded {len(examples):,} BLiMP pairs")
+
+    def sentence_logprob(text: str) -> float:
+        ids = tokenizer.encode(text, add_special_tokens=False)
+        if len(ids) < 2:
+            return 0.0
+        t = torch.tensor(ids, dtype=torch.long).unsqueeze(0).to(DEVICE)
+        with torch.autocast(device_type="cuda", dtype=torch.bfloat16):
+            logits, _ = model(t)
+        lp = F.log_softmax(logits[0, :-1, :], dim=-1)
+        return lp[torch.arange(len(ids) - 1), t[0, 1:]].sum().item()
+
+    correct_flags: list[float] = []
+    paradigm_scores: dict[str, list] = {}
+    contaminated = 0
+
+    with torch.no_grad():
+        for ex in examples:
+            good = ex.get("sentence_good", "")
+            bad  = ex.get("sentence_bad",  "")
+            p    = ex.get("linguistics_term", "unknown")
+            if not good or not bad:
+                continue
+            if training_hashes and (
+                doc_hash(good) in training_hashes or doc_hash(bad) in training_hashes
+            ):
+                contaminated += 1
+                continue
+            correct = float(sentence_logprob(good) > sentence_logprob(bad))
+            correct_flags.append(correct)
+            paradigm_scores.setdefault(p, []).append(correct)
+
+    mean, lo, hi = bootstrap_ci(correct_flags)
+    paradigm_summary = {p: round(np.mean(s) * 100, 1) for p, s in paradigm_scores.items()}
+    result = {
+        "metric":           "BLiMP Accuracy",
+        "accuracy":         round(mean, 4),
+        "accuracy_pct":     round(mean * 100, 2),
+        "95ci_pct":         [round(lo * 100, 2), round(hi * 100, 2)],
+        "n_pairs":          len(correct_flags),
+        "contaminated":     contaminated,
+        "paradigm_scores":  paradigm_summary,
+        "hardest_paradigm": min(paradigm_summary, key=paradigm_summary.get) if paradigm_summary else "N/A",
+        "easiest_paradigm": max(paradigm_summary, key=paradigm_summary.get) if paradigm_summary else "N/A",
+    }
+    log.info(f"BLiMP: {mean*100:.1f}%  95%CI: [{lo*100:.1f}%, {hi*100:.1f}%]")
+    return result
+
+
+# ── Main ──────────────────────────────────────────────────────────────────────
+
+def main(args: argparse.Namespace) -> None:
+    with open(args.config) as f:
+        cfg = json.load(f)
+
+    tokenizer = AutoTokenizer.from_pretrained(TOKENIZER_ID, use_fast=True)
+    model     = load_model(args.checkpoint, cfg)
+
+    training_hashes: Optional[set] = None
+    if args.training_hashes:
+        training_hashes = set(json.loads(Path(args.training_hashes).read_text()))
+        log.info(f"Loaded {len(training_hashes):,} training hashes for contamination check.")
+
+    results = {
+        "checkpoint":  args.checkpoint,
+        "wikitext103": eval_wikitext103(model, tokenizer, cfg["context_len"], training_hashes=training_hashes),
+        "lambada":     eval_lambada(model, tokenizer, training_hashes=training_hashes),
+        "blimp":       eval_blimp(model, tokenizer, training_hashes=training_hashes),
+    }
+
+    out = Path(args.out)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text(json.dumps(results, indent=2))
+    log.info(f"\nEvaluation report → {out}")
+
+    print("\n" + "=" * 54)
+    print("  EVALUATION SUMMARY")
+    print("=" * 54)
+    wt = results["wikitext103"]
+    la = results["lambada"]
+    bl = results["blimp"]
+    print(f"  WikiText-103 PPL : {wt['perplexity']:.2f}  95%CI {wt['ppl_95ci']}")
+    print(f"  LAMBADA Accuracy : {la['accuracy_pct']:.1f}%  95%CI {la['95ci_pct']}")
+    print(f"  BLiMP Accuracy   : {bl['accuracy_pct']:.1f}%  95%CI {bl['95ci_pct']}")
+    print("=" * 54)
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--checkpoint",      required=True)
+    parser.add_argument("--config",          required=True)
+    parser.add_argument("--out",             default="results/evaluation_report.json")
+    parser.add_argument("--training_hashes", default=None)
+    main(parser.parse_args())
