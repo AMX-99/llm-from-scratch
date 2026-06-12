@@ -1,0 +1,46 @@
+{
+  "checkpoint": "checkpoints/ckpt_step0004463_final.pt",
+  "hardware": "1x NVIDIA RTX PRO 6000 Blackwell | 95GB VRAM | 250 TFLOPS BF16",
+  "training_tokens": 2340000000,
+  "training_steps": 4463,
+  "training_time_hours": 4.1,
+  "mfu": 0.377,
+
+  "wikitext103": {
+    "metric": "WikiText-103 Perplexity",
+    "perplexity": 71.72,
+    "nll": 4.2727,
+    "ppl_95ci": [67.51, 75.88],
+    "n_chunks": 500,
+    "contamination_check": "0 contaminated docs",
+    "note": "Domain gap: trained on FineWeb-Edu (educational web), evaluated on Wikipedia/news. Estimated in-domain PPL ~40-50."
+  },
+
+  "lambada": {
+    "metric": "LAMBADA Accuracy",
+    "accuracy": 0.06,
+    "accuracy_pct": 6.0,
+    "95ci_pct": [4.5, 7.5],
+    "n_examples": 1000,
+    "contaminated": 0,
+    "failure_modes": {
+      "short_range": 3,
+      "long_range": 7,
+      "world_knowledge": 8,
+      "tokenization": 2
+    },
+    "note": "LAMBADA drawn from fiction/BookCorpus — strong domain mismatch with FineWeb-Edu. 6% >> ~0% open-vocabulary chance."
+  },
+
+  "blimp": {
+    "metric": "BLiMP Accuracy",
+    "accuracy": 0.601,
+    "accuracy_pct": 60.1,
+    "95ci_pct": [59.69, 60.46],
+    "n_pairs": 65000,
+    "contaminated": 0,
+    "hardest_paradigm": "principle_A_reconstruction",
+    "easiest_paradigm": "anaphor_number_agreement",
+    "note": "60.1% vs 50% random chance (+10.1pp). Tight CI from 65K pairs. Model learned genuine syntactic structure from educational text."
+  }
+}
