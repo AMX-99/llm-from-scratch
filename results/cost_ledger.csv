@@ -1,0 +1,2 @@
+date,run_name,gpu_type,n_gpus,estimated_cost,actual_cost,estimation_error_pct,mfu,final_val_loss
+2026-06-12 09:26,lightning_1gpu_chinchilla,RTX6000Pro,1,0.0,0.0,0.0,0.3770,3.4210
